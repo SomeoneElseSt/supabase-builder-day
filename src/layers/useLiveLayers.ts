@@ -21,11 +21,7 @@ function refreshLayer(layer: LayerDefinition, signal: AbortSignal, update: (stat
     .then((snapshot) => update({ status: 'ready', snapshot }))
     .catch((error: unknown) => {
       if (signal.aborted) return
-      const message = error instanceof Error ? error.message : String(error)
-      setStates((current) => ({
-        ...current,
-        [layer.id]: { ...current[layer.id], status: 'error', error: message },
-      }))
+      update({ status: 'error', error: error instanceof Error ? error.message : String(error) })
     })
 }
 
@@ -42,7 +38,7 @@ export function useLiveLayers(layers: LayerDefinition[], enabled: Record<string,
 
     for (const layer of layers) {
       const update = (state: LayerState) =>
-        setStates((current) => ({ ...current, [layer.id]: state }))
+        setStates((current) => ({ ...current, [layer.id]: { ...current[layer.id], ...state } }))
 
       const tick = () => {
         if (!enabledRef.current[layer.id]) return

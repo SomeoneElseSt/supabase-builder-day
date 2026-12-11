@@ -3,12 +3,18 @@ import { cachedRoute, requestRoutes } from './routes'
 
 /** adsb.lol point query: the API caps the radius at 250 nautical miles. */
 const RADIUS_NM = 250
-const CADENCE_MS = 120_000
+/** adsb.lol burst-buckets requests: fewer calls per poll keeps us out of 429 territory. */
+const CADENCE_MS = 60_000
 const MAX_FEATURES = 400
 /** Positions older than this are dropped so the globe shows current traffic. */
 const MAX_POSITION_AGE_S = 45
-/** Space out the region requests so a poll does not arrive as one 8-request burst. */
-const STAGGER_MS = 300
+/** Rotate through the regions so each poll only spends two upstream requests. */
+const REGIONS_PER_POLL = 2
+/** Space out the region requests so a poll does not arrive as a burst. */
+const STAGGER_MS = 800
+/** Exponential backoff after failures: 30 s, 1 min, 2 min, capped at 5 min. */
+const BASE_BACKOFF_MS = 30_000
+const MAX_BACKOFF_MS = 300_000
 // Browser requests go through the now-proxy Edge Function: adsb.lol sends no CORS headers.
 const ENDPOINT =
   'https://savnfommsrafniqowvrq.supabase.co/functions/v1/now-proxy?path=/v2/point'
@@ -52,6 +58,18 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+type RegionError = Error & { status?: number; retryAfterMs?: number }
+
+function regionError(status: number, region: { lat: number; lon: number }, retryAfter: string | null): RegionError {
+  const error: RegionError = new Error(
+    `adsb.lol responded ${status} for ${region.lat},${region.lon}`,
+  )
+  error.status = status
+  const seconds = Number(retryAfter)
+  if (Number.isFinite(seconds) && seconds > 0) error.retryAfterMs = seconds * 1000
+  return error
+}
+
 async function fetchRegion(
   region: { lat: number; lon: number },
   index: number,
@@ -62,20 +80,21 @@ async function fetchRegion(
     signal,
     headers: { Accept: 'application/json' },
   })
-  if (!response.ok) {
-    throw new Error(`adsb.lol responded ${response.status} for ${region.lat},${region.lon}`)
-  }
+  if (!response.ok) throw regionError(response.status, region, response.headers.get('retry-after'))
   const body = (await response.json()) as PointResponse
   return body.ac ?? []
 }
 
 /**
- * Fan out over every region. Partial failures are tolerated as long as at least
- * one region answered; a total failure surfaces the real upstream error.
+ * Fan out over the regions of this poll. Partial failures are tolerated as long
+ * as at least one region answered; a total failure surfaces the real upstream error.
  */
-async function fetchRegions(signal?: AbortSignal): Promise<Aircraft[]> {
+async function fetchRegions(
+  regions: { lat: number; lon: number }[],
+  signal?: AbortSignal,
+): Promise<Aircraft[]> {
   const results = await Promise.allSettled(
-    REGIONS.map((region, index) => fetchRegion(region, index, signal)),
+    regions.map((region, index) => fetchRegion(region, index, signal)),
   )
   const aircraft: Aircraft[] = []
   const errors: unknown[] = []
@@ -87,10 +106,40 @@ async function fetchRegions(signal?: AbortSignal): Promise<Aircraft[]> {
     errors.push(result.reason)
   }
   if (aircraft.length === 0 && errors.length > 0) {
-    const reason = errors[0] instanceof Error ? errors[0].message : String(errors[0])
-    throw new Error(`adsb.lol returned no data (${reason})`)
+    const first = errors[0] as RegionError
+    const failure: RegionError = new Error(
+      `adsb.lol returned no data (${first instanceof Error ? first.message : String(first)})`,
+    )
+    failure.status = first?.status
+    failure.retryAfterMs = first?.retryAfterMs
+    throw failure
   }
   return aircraft
+}
+
+/** Round-robin cursor over REGIONS, so consecutive polls cover different airspace. */
+let regionCursor = 0
+/** Consecutive failed polls; drives the backoff window. */
+let consecutiveFailures = 0
+/** Epoch ms before which no upstream request is attempted. */
+let backoffUntil = 0
+/** Last snapshot that actually came from adsb.lol, replayed while rate limited. */
+let lastGood: { features: LayerFeature[]; fetchedAt: number } | null = null
+
+function nextRegions(): { lat: number; lon: number }[] {
+  const picked: { lat: number; lon: number }[] = []
+  for (let offset = 0; offset < REGIONS_PER_POLL; offset++) {
+    picked.push(REGIONS[(regionCursor + offset) % REGIONS.length])
+  }
+  regionCursor = (regionCursor + REGIONS_PER_POLL) % REGIONS.length
+  return picked
+}
+
+function nextBackoffMs(error: RegionError): number {
+  const exponential = BASE_BACKOFF_MS * 2 ** Math.max(0, consecutiveFailures - 1)
+  const capped = Math.min(exponential, MAX_BACKOFF_MS)
+  // A Retry-After from the upstream always wins when it asks for longer.
+  return Math.max(capped, error.retryAfterMs ?? 0)
 }
 
 /** Same aircraft is visible from several discs: keep the freshest position per hex. */
@@ -190,12 +239,31 @@ export const flightsLayer: LayerDefinition = {
   color: '#38bdf8',
   cadenceMs: CADENCE_MS,
   async fetchSnapshot(signal) {
-    const merged = mergeByHex(await fetchRegions(signal))
+    if (lastGood && Date.now() < backoffUntil) {
+      return { ...lastGood, source: 'adsb.lol (rate limited, last known positions)' }
+    }
+
+    let aircraft: Aircraft[]
+    try {
+      aircraft = await fetchRegions(nextRegions(), signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      consecutiveFailures++
+      backoffUntil = Date.now() + nextBackoffMs(error as RegionError)
+      // A cached snapshot is real data: serve it instead of blanking the layer.
+      if (lastGood) return { ...lastGood, source: 'adsb.lol (rate limited, last known positions)' }
+      throw error
+    }
+
+    consecutiveFailures = 0
+    backoffUntil = 0
+    const merged = mergeByHex(aircraft)
     const features = merged
       .filter(isRenderable)
       .sort(compareInterest)
       .slice(0, MAX_FEATURES)
       .map(toFeature)
+    if (features.length > 0) lastGood = { features, fetchedAt: Date.now() }
     requestRoutes(features.map((feature) => feature.meta?.callsign as string | null))
     return {
       features,

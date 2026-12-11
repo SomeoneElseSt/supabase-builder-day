@@ -1,6 +1,11 @@
 import type { GeoProjection } from 'd3-geo';
 
-export type GlobeLayerFeature = { id: string; lat: number; lng: number; value?: number; label?: string; glyph?: string };
+export type GlobeLayerFeature = { id: string; lat: number; lng: number; value?: number; label?: string; glyph?: string;
+  /** Degrees clockwise from north; features with a bearing draw as a heading-rotated plane. */
+  bearing?: number;
+  /** Feet above sea level; lifts planes off the surface in screen space. */
+  altitude?: number;
+};
 
 export type GlobeLayer = {
   id: string;
@@ -155,7 +160,13 @@ export function drawLayers({ ctx, projection, clusters, zoom, center, hits }: Dr
 
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = alpha * fade;
+    const isPlane = cluster.count === 1 && (cluster.layerId === 'flights' || cluster.lead.bearing !== undefined);
     const glyph = cluster.count === 1 && zoom > 1.05 ? cluster.lead.glyph : undefined;
+    if (isPlane) {
+      const at = drawPlane(ctx, projection, cluster, point, zoom, alpha * fade);
+      hits.push({ cluster, x: at[0], y: at[1], r: Math.max(r, 7) });
+      continue;
+    }
     if (glyph) {
       ctx.font = `500 ${Math.round(10 + Math.min(8, (zoom - 1) * 3))}px ${GROTESK}`;
       ctx.fillStyle = cluster.color;
@@ -223,6 +234,116 @@ export function drawLayers({ ctx, projection, clusters, zoom, center, hits }: Dr
     }
   }
   ctx.restore();
+}
+
+const PLANE_MAX_ALTITUDE_FT = 45000;
+
+/** Screen-space heading: project a point a little ahead along the great-circle bearing. */
+function screenAngle(projection: GeoProjection, lng: number, lat: number, bearing: number, from: [number, number]): number {
+  const step = 0.2;
+  const b = bearing * RAD;
+  const ahead = projection([lng + (step * Math.sin(b)) / Math.max(0.05, Math.cos(lat * RAD)), lat + step * Math.cos(b)]);
+  if (!ahead) return 0;
+  return Math.atan2(ahead[1] - from[1], ahead[0] - from[0]);
+}
+
+/** Paper-plane silhouette pointing along +x, unit length ~1. */
+function tracePlane(ctx: CanvasRenderingContext2D, s: number) {
+  ctx.beginPath();
+  ctx.moveTo(1.0 * s, 0);
+  ctx.lineTo(0.05 * s, -0.16 * s);
+  ctx.lineTo(-0.25 * s, -0.95 * s);
+  ctx.lineTo(-0.45 * s, -0.95 * s);
+  ctx.lineTo(-0.3 * s, -0.16 * s);
+  ctx.lineTo(-0.72 * s, -0.12 * s);
+  ctx.lineTo(-0.88 * s, -0.42 * s);
+  ctx.lineTo(-1.0 * s, -0.42 * s);
+  ctx.lineTo(-0.92 * s, 0);
+  ctx.lineTo(-1.0 * s, 0.42 * s);
+  ctx.lineTo(-0.88 * s, 0.42 * s);
+  ctx.lineTo(-0.72 * s, 0.12 * s);
+  ctx.lineTo(-0.3 * s, 0.16 * s);
+  ctx.lineTo(-0.45 * s, 0.95 * s);
+  ctx.lineTo(-0.25 * s, 0.95 * s);
+  ctx.lineTo(0.05 * s, 0.16 * s);
+  ctx.closePath();
+}
+
+/** Plane with shadow, trail and altitude lift. Returns the drawn (lifted) position. */
+function drawPlane(
+  ctx: CanvasRenderingContext2D,
+  projection: GeoProjection,
+  cluster: Cluster,
+  ground: [number, number],
+  zoom: number,
+  opacity: number,
+): [number, number] {
+  const feature = cluster.lead;
+  const size = Math.min(13, 4.5 + 2.2 * Math.log2(Math.max(1, zoom)));
+  const altitude = Math.max(0, Math.min(PLANE_MAX_ALTITUDE_FT, feature.altitude ?? feature.value ?? 0));
+  const liftFrac = altitude / PLANE_MAX_ALTITUDE_FT;
+  const [cx, cy] = projection.translate();
+  const dx = ground[0] - cx;
+  const dy = ground[1] - cy;
+  const dist = Math.hypot(dx, dy) || 1;
+  const lift = liftFrac * size * 0.9;
+  // Lift outward from the globe centre, plus a constant upward nudge so near-centre planes still separate from their shadow.
+  const px = ground[0] + (dx / dist) * lift;
+  const py = ground[1] + (dy / dist) * lift - lift * 0.6;
+  const angle = screenAngle(projection, feature.lng, feature.lat, feature.bearing ?? 0, ground);
+  const color = cluster.color;
+
+  ctx.save();
+  // Shadow on the surface.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = opacity * (0.55 - 0.3 * liftFrac);
+  ctx.translate(ground[0], ground[1]);
+  ctx.rotate(angle);
+  ctx.fillStyle = 'rgba(0,0,0,0.85)';
+  tracePlane(ctx, size * (0.95 - 0.15 * liftFrac));
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(angle);
+  // Contrail: fading line behind the tail.
+  ctx.globalCompositeOperation = 'lighter';
+  const trailLength = size * (2.6 + 2 * liftFrac);
+  const trail = ctx.createLinearGradient(-size, 0, -size - trailLength, 0);
+  trail.addColorStop(0, color);
+  trail.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.globalAlpha = opacity * 0.7;
+  ctx.strokeStyle = trail;
+  ctx.lineWidth = Math.max(1, size * 0.16);
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-size * 0.9, 0);
+  ctx.lineTo(-size - trailLength, 0);
+  ctx.stroke();
+
+  // Body: accent fill, dark keyline, white highlight on the sun-facing wing for volume.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = opacity;
+  tracePlane(ctx, size);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.lineWidth = 0.8;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(4,6,10,0.9)';
+  ctx.stroke();
+  ctx.globalAlpha = opacity * 0.85;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(size, 0);
+  ctx.lineTo(0.05 * size, -0.16 * size);
+  ctx.lineTo(-0.25 * size, -0.95 * size);
+  ctx.lineTo(-0.1 * size, -0.2 * size);
+  ctx.lineTo(-0.6 * size, -0.05 * size);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  return [px, py];
 }
 
 function formatValue(value: number): string {
