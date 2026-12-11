@@ -20,6 +20,7 @@ const PROXY = 'https://savnfommsrafniqowvrq.supabase.co/functions/v1/now-proxy?p
 const ENDPOINT = `${PROXY}/v2/point`
 /** OpenSky: one anonymous request covers the whole planet (no key needed). */
 const OPENSKY_ENDPOINT = `${PROXY}/api/states/all`
+const OPENSKY_TIMEOUT_MS = 8_000
 const METERS_TO_FEET = 3.28084
 const MPS_TO_KNOTS = 1.943844
 
@@ -165,7 +166,10 @@ function fromOpenSky(state: OpenSkyState): Aircraft | null {
 }
 
 async function fetchOpenSky(signal?: AbortSignal): Promise<Aircraft[]> {
-  const response = await fetch(OPENSKY_ENDPOINT, { signal, headers: { Accept: 'application/json' } })
+  const timeout = AbortSignal.timeout(OPENSKY_TIMEOUT_MS)
+  const response = await fetch(OPENSKY_ENDPOINT, {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    headers: { Accept: 'application/json' } })
   if (!response.ok) {
     throw sourceError(response.status, 'OpenSky', response.headers.get('retry-after'))
   }
@@ -180,8 +184,9 @@ async function fetchOpenSky(signal?: AbortSignal): Promise<Aircraft[]> {
  */
 async function fetchAnySource(signal?: AbortSignal): Promise<{ aircraft: Aircraft[]; source: string }> {
   const attempts: { label: string; run: () => Promise<Aircraft[]> }[] = [
-    { label: 'OpenSky', run: () => fetchOpenSky(signal) },
+    // adsb.lol first: it answers in ~1 s. OpenSky through the proxy can hang for 30 s+.
     { label: 'adsb.lol', run: () => fetchRegions(nextRegions(), signal) },
+    { label: 'OpenSky', run: () => fetchOpenSky(signal) },
   ]
   let lastError: SourceError | null = null
   for (const attempt of attempts) {

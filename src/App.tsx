@@ -3,6 +3,7 @@ import { EarthGlobe } from './globe'
 import { LAYERS } from './layers'
 import { useLiveLayers } from './layers/useLiveLayers'
 import type { LayerFeature } from './layers/types'
+import { fetchRoute } from './layers/flights/routes'
 import './App.css'
 
 type ViewMode = 'hold' | 'cycle'
@@ -32,6 +33,23 @@ export default function App() {
   const modeMenu = useRef<HTMLDetailsElement>(null)
   const audio = useRef<HTMLAudioElement | null>(null)
   const [selected, setSelected] = useState<LayerFeature | null>(null)
+
+  // Resolve the route for the clicked flight immediately instead of waiting for the next refresh.
+  useEffect(() => {
+    const callsign = selected?.meta?.callsign
+    const selectedId = selected?.id
+    if (typeof callsign !== 'string' || selected?.meta?.from || !selectedId) return
+    let cancelled = false
+    void fetchRoute(callsign).then((route) => {
+      if (cancelled || !route) return
+      setSelected((current) =>
+        current && current.id === selectedId
+          ? { ...current, meta: { ...current.meta, from: route.from, to: route.to, airline: route.airline } }
+          : current,
+      )
+    })
+    return () => { cancelled = true }
+  }, [selected])
   const [playing, setPlaying] = useState<LayerFeature | null>(null)
   const states = useLiveLayers(LAYERS, enabled)
   const clock = useClock()
@@ -48,6 +66,8 @@ export default function App() {
           value: feature.value,
           label: feature.label,
           glyph: feature.glyph,
+          bearing: typeof feature.meta?.heading === 'number' ? feature.meta.heading : undefined,
+          altitude: typeof feature.meta?.altitude === 'number' ? feature.meta.altitude : undefined,
         })),
       })),
     [states, enabled],
@@ -141,7 +161,7 @@ export default function App() {
                 >
                   <span className="layers__name">{layer.name}</span>
                   <span className="layers__count">
-                    {state?.status === 'error' ? '--' : count}
+                    {state?.status === 'error' ? '--' : !state?.snapshot ? '…' : count}
                   </span>
                 </button>
               </li>
@@ -177,7 +197,9 @@ export default function App() {
             <button type="button" className="card__close" onClick={() => setSelected(null)} aria-label="Close">×</button>
           </div>
           <div className="card__route">
-            {selected.meta?.from ?? '--'} <span className="card__arrow">→</span> {selected.meta?.to ?? '--'}
+            {selected.meta?.from
+              ? <>{selected.meta.from} <span className="card__arrow">→</span> {selected.meta.to}</>
+              : <span className="card__arrow">Route unknown</span>}
           </div>
           <div className="card__meta">
             <span>{selected.sublabel ?? ''}</span>

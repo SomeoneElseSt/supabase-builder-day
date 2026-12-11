@@ -63,3 +63,10 @@ export function requestRoutes(callsigns: (string | null)[]): void {
     started += 1
   }
 }
+
+/** Look up one callsign now (cached), for the clicked-flight card. */
+export async function fetchRoute(callsign: string | null): Promise<FlightRoute | null> {
+  if (!callsign) return null
+  if (!routeCache.has(callsign)) await lookupRoute(callsign)
+  return routeCache.get(callsign) ?? null
+}
