@@ -7,9 +7,9 @@ export type EarthImages = {
 };
 
 const BASE = import.meta.env.BASE_URL;
-const DAY_URL = `${BASE}textures/earth-blue-marble.jpg`;
-const NIGHT_URL = `${BASE}textures/earth-night.jpg`;
-const TOPOLOGY_URL = `${BASE}textures/earth-topology.png`;
+const DAY_URL = `${BASE}textures/earth-blue-marble.webp`;
+const NIGHT_URL = `${BASE}textures/earth-night.webp`;
+const TOPOLOGY_URL = `${BASE}textures/earth-topology.webp`;
 
 let cache: Promise<EarthImages | null> | null = null;
 

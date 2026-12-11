@@ -28,7 +28,7 @@ export type DetailView = {
 const images = new Map<string, Promise<HTMLImageElement | null>>();
 
 function loadTile(kind: 'day' | 'night', level: number, x: number, y: number) {
-  const url = `${BASE}/${kind}/${level}/${x}_${y}.jpg`;
+  const url = `${BASE}/${kind}/${level}/${x}_${y}.webp`;
   let pending = images.get(url);
   if (pending) return pending;
   const image = new Image();
