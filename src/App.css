@@ -1,0 +1,212 @@
+:root {
+  --ink: #e8edf4;
+  --ink-dim: #8b98a9;
+  --ink-faint: #55606e;
+  --line: rgba(232, 237, 244, 0.09);
+  --surface: rgba(8, 12, 19, 0.72);
+  --accent: #f2b45a;
+  --font: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+.stage {
+  position: relative;
+  height: 100dvh;
+  width: 100vw;
+  overflow: hidden;
+  background: #05080e;
+  color: var(--ink);
+  font-family: var(--font);
+}
+
+.chrome {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: opacity 420ms ease-out, filter 420ms ease-out;
+}
+
+.chrome--hidden {
+  opacity: 0;
+  filter: blur(2px);
+}
+
+.chrome > * {
+  pointer-events: auto;
+}
+
+.masthead {
+  position: absolute;
+  top: 28px;
+  left: 32px;
+  max-width: 20rem;
+}
+
+.masthead__title {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 600;
+  letter-spacing: 0.38em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.masthead__sub {
+  margin: 8px 0 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--ink-dim);
+  letter-spacing: 0.01em;
+}
+
+.stage-legend {
+  position: absolute;
+  left: 32px;
+  bottom: 24px;
+}
+
+.rail {
+  position: absolute;
+  top: 28px;
+  right: 32px;
+  width: 208px;
+  padding: 12px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  backdrop-filter: blur(6px);
+}
+
+.rail__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 2px;
+}
+
+.rail__item {
+  display: grid;
+  grid-template-columns: 8px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-faint);
+  font: inherit;
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease-out, color 140ms ease-out;
+}
+
+.rail__item:hover {
+  background: rgba(232, 237, 244, 0.05);
+  color: var(--ink-dim);
+}
+
+.rail__item--on {
+  color: var(--ink);
+}
+
+.rail__item--spot {
+  background: rgba(232, 237, 244, 0.06);
+}
+
+.rail__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  opacity: 0.28;
+  transition: opacity 140ms ease-out;
+}
+
+.rail__item--on .rail__dot {
+  opacity: 1;
+}
+
+.rail__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rail__count {
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-faint);
+}
+
+.rail__total {
+  margin: 9px 8px 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-faint);
+}
+
+.controls {
+  position: absolute;
+  right: 32px;
+  bottom: 24px;
+  display: flex;
+  gap: 8px;
+}
+
+.control {
+  display: grid;
+  gap: 2px;
+  min-width: 84px;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink-dim);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease-out, color 140ms ease-out;
+}
+
+.control:hover {
+  border-color: rgba(232, 237, 244, 0.2);
+  color: var(--ink);
+}
+
+.control__label {
+  font-size: 0.6rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+.control__value {
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.chrome-hint {
+  position: absolute;
+  right: 24px;
+  bottom: 18px;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-faint);
+  font: inherit;
+  font-size: 0.7rem;
+  cursor: pointer;
+  opacity: 0.4;
+  transition: opacity 200ms ease-out;
+}
+
+.chrome-hint:hover {
+  opacity: 1;
+}
