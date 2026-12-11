@@ -3,7 +3,7 @@ import { cachedRoute, requestRoutes } from './routes'
 
 /** adsb.lol point query: the API caps the radius at 250 nautical miles. */
 const RADIUS_NM = 250
-const CADENCE_MS = 60_000
+const CADENCE_MS = 120_000
 const MAX_FEATURES = 400
 /** Positions older than this are dropped so the globe shows current traffic. */
 const MAX_POSITION_AGE_S = 45
@@ -19,13 +19,9 @@ const ENDPOINT =
  */
 const REGIONS: { lat: number; lon: number }[] = [
   { lat: 40.7, lon: -74.0 }, // New York
-  { lat: 41.9, lon: -87.6 }, // Chicago
   { lat: 34.0, lon: -118.2 }, // Los Angeles
   { lat: 51.5, lon: -0.5 }, // London
-  { lat: 50.0, lon: 8.5 }, // Frankfurt
-  { lat: 25.2, lon: 55.3 }, // Dubai
   { lat: 35.7, lon: 139.7 }, // Tokyo
-  { lat: 31.2, lon: 121.5 }, // Shanghai
 ]
 
 type Aircraft = {

@@ -21,7 +21,11 @@ function refreshLayer(layer: LayerDefinition, signal: AbortSignal, update: (stat
     .then((snapshot) => update({ status: 'ready', snapshot }))
     .catch((error: unknown) => {
       if (signal.aborted) return
-      update({ status: 'error', error: error instanceof Error ? error.message : String(error) })
+      const message = error instanceof Error ? error.message : String(error)
+      setStates((current) => ({
+        ...current,
+        [layer.id]: { ...current[layer.id], status: 'error', error: message },
+      }))
     })
 }
 
