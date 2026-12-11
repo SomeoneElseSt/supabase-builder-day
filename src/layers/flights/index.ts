@@ -188,8 +188,9 @@ async function fetchAnySource(signal?: AbortSignal): Promise<{ aircraft: Aircraf
   const attempts: { label: string; run: () => Promise<Aircraft[]> }[] = [
     // adsb.lol first: it answers in ~1 s. OpenSky through the proxy can hang for 30 s+.
     { label: 'adsb.lol', run: () => fetchRegions(nextRegions(), signal) },
-    { label: 'OpenSky', run: () => fetchOpenSky(signal) },
   ]
+  // The global backstop only matters when there is nothing cached to fall back on.
+  if (!lastGood) attempts.push({ label: 'OpenSky', run: () => fetchOpenSky(signal) })
   let lastError: SourceError | null = null
   for (const attempt of attempts) {
     try {
