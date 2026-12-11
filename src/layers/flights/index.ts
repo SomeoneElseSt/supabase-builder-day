@@ -15,9 +15,13 @@ const STAGGER_MS = 800
 /** Exponential backoff after failures: 30 s, 1 min, 2 min, capped at 5 min. */
 const BASE_BACKOFF_MS = 30_000
 const MAX_BACKOFF_MS = 300_000
-// Browser requests go through the now-proxy Edge Function: adsb.lol sends no CORS headers.
-const ENDPOINT =
-  'https://savnfommsrafniqowvrq.supabase.co/functions/v1/now-proxy?path=/v2/point'
+// Browser requests go through the now-proxy Edge Function: neither upstream sends usable CORS headers.
+const PROXY = 'https://savnfommsrafniqowvrq.supabase.co/functions/v1/now-proxy?path='
+const ENDPOINT = `${PROXY}/v2/point`
+/** OpenSky: one anonymous request covers the whole planet (no key needed). */
+const OPENSKY_ENDPOINT = `${PROXY}/api/states/all`
+const METERS_TO_FEET = 3.28084
+const MPS_TO_KNOTS = 1.943844
 
 /**
  * Busiest airspace on the planet, one point query each, fetched in parallel.
@@ -50,6 +54,30 @@ type PointResponse = {
   now?: number
 }
 
+/** [icao24, callsign, country, time_position, last_contact, lon, lat, baro_alt, on_ground, velocity, track, vertical_rate, sensors, geo_alt, squawk] */
+type OpenSkyState = [
+  string,
+  string | null,
+  string | null,
+  number | null,
+  number | null,
+  number | null,
+  number | null,
+  number | null,
+  boolean,
+  number | null,
+  number | null,
+  number | null,
+  number[] | null,
+  number | null,
+  string | null,
+]
+
+type OpenSkyResponse = {
+  time?: number
+  states?: OpenSkyState[] | null
+}
+
 function regionUrl(region: { lat: number; lon: number }): string {
   return `${ENDPOINT}/${region.lat}/${region.lon}/${RADIUS_NM}`
 }
@@ -58,12 +86,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-type RegionError = Error & { status?: number; retryAfterMs?: number }
+type SourceError = Error & { status?: number; retryAfterMs?: number }
 
-function regionError(status: number, region: { lat: number; lon: number }, retryAfter: string | null): RegionError {
-  const error: RegionError = new Error(
-    `adsb.lol responded ${status} for ${region.lat},${region.lon}`,
-  )
+function sourceError(status: number, label: string, retryAfter: string | null): SourceError {
+  const error: SourceError = new Error(`${label} responded ${status}`)
   error.status = status
   const seconds = Number(retryAfter)
   if (Number.isFinite(seconds) && seconds > 0) error.retryAfterMs = seconds * 1000
@@ -80,7 +106,10 @@ async function fetchRegion(
     signal,
     headers: { Accept: 'application/json' },
   })
-  if (!response.ok) throw regionError(response.status, region, response.headers.get('retry-after'))
+  if (!response.ok) {
+    const label = `adsb.lol ${region.lat},${region.lon}`
+    throw sourceError(response.status, label, response.headers.get('retry-after'))
+  }
   const body = (await response.json()) as PointResponse
   return body.ac ?? []
 }
@@ -106,8 +135,8 @@ async function fetchRegions(
     errors.push(result.reason)
   }
   if (aircraft.length === 0 && errors.length > 0) {
-    const first = errors[0] as RegionError
-    const failure: RegionError = new Error(
+    const first = errors[0] as SourceError
+    const failure: SourceError = new Error(
       `adsb.lol returned no data (${first instanceof Error ? first.message : String(first)})`,
     )
     failure.status = first?.status
@@ -115,6 +144,55 @@ async function fetchRegions(
     throw failure
   }
   return aircraft
+}
+
+/** OpenSky state vector -> the same shape adsb.lol returns, in imperial units. */
+function fromOpenSky(state: OpenSkyState): Aircraft | null {
+  const [hex, callsign, , timePosition, lastContact, lon, lat, baroAlt, onGround, velocity, track, , , , squawk] = state
+  if (typeof lat !== 'number' || typeof lon !== 'number') return null
+  const seenAt = timePosition ?? lastContact
+  return {
+    hex,
+    flight: callsign ?? undefined,
+    alt_baro: onGround ? 'ground' : typeof baroAlt === 'number' ? baroAlt * METERS_TO_FEET : undefined,
+    gs: typeof velocity === 'number' ? velocity * MPS_TO_KNOTS : undefined,
+    track: typeof track === 'number' ? track : undefined,
+    squawk: squawk ?? undefined,
+    lat,
+    lon,
+    seen_pos: typeof seenAt === 'number' ? Math.max(0, Date.now() / 1000 - seenAt) : undefined,
+  }
+}
+
+async function fetchOpenSky(signal?: AbortSignal): Promise<Aircraft[]> {
+  const response = await fetch(OPENSKY_ENDPOINT, { signal, headers: { Accept: 'application/json' } })
+  if (!response.ok) {
+    throw sourceError(response.status, 'OpenSky', response.headers.get('retry-after'))
+  }
+  const body = (await response.json()) as OpenSkyResponse
+  const states = body.states ?? []
+  return states.map(fromOpenSky).filter((plane): plane is Aircraft => plane !== null)
+}
+
+/**
+ * OpenSky first (one request for the whole globe), adsb.lol regions second.
+ * Only fails when every source failed, and reports the last real error.
+ */
+async function fetchAnySource(signal?: AbortSignal): Promise<{ aircraft: Aircraft[]; source: string }> {
+  const attempts: { label: string; run: () => Promise<Aircraft[]> }[] = [
+    { label: 'OpenSky', run: () => fetchOpenSky(signal) },
+    { label: 'adsb.lol', run: () => fetchRegions(nextRegions(), signal) },
+  ]
+  let lastError: SourceError | null = null
+  for (const attempt of attempts) {
+    try {
+      return { aircraft: await attempt.run(), source: attempt.label }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      lastError = error as SourceError
+    }
+  }
+  throw lastError ?? new Error('no flight source answered')
 }
 
 /** Round-robin cursor over REGIONS, so consecutive polls cover different airspace. */
@@ -126,6 +204,11 @@ let backoffUntil = 0
 /** Last snapshot that actually came from adsb.lol, replayed while rate limited. */
 let lastGood: { features: LayerFeature[]; fetchedAt: number } | null = null
 
+function cachedSnapshot(): { features: LayerFeature[]; fetchedAt: number; source: string } {
+  if (!lastGood) throw new Error('no cached flight snapshot')
+  return { ...lastGood, source: 'flights (cached, upstream rate limited)' }
+}
+
 function nextRegions(): { lat: number; lon: number }[] {
   const picked: { lat: number; lon: number }[] = []
   for (let offset = 0; offset < REGIONS_PER_POLL; offset++) {
@@ -135,7 +218,7 @@ function nextRegions(): { lat: number; lon: number }[] {
   return picked
 }
 
-function nextBackoffMs(error: RegionError): number {
+function nextBackoffMs(error: SourceError): number {
   const exponential = BASE_BACKOFF_MS * 2 ** Math.max(0, consecutiveFailures - 1)
   const capped = Math.min(exponential, MAX_BACKOFF_MS)
   // A Retry-After from the upstream always wins when it asks for longer.
@@ -239,25 +322,23 @@ export const flightsLayer: LayerDefinition = {
   color: '#38bdf8',
   cadenceMs: CADENCE_MS,
   async fetchSnapshot(signal) {
-    if (lastGood && Date.now() < backoffUntil) {
-      return { ...lastGood, source: 'adsb.lol (rate limited, last known positions)' }
-    }
+    if (lastGood && Date.now() < backoffUntil) return cachedSnapshot()
 
-    let aircraft: Aircraft[]
+    let result: { aircraft: Aircraft[]; source: string }
     try {
-      aircraft = await fetchRegions(nextRegions(), signal)
+      result = await fetchAnySource(signal)
     } catch (error) {
       if (signal?.aborted) throw error
       consecutiveFailures++
-      backoffUntil = Date.now() + nextBackoffMs(error as RegionError)
+      backoffUntil = Date.now() + nextBackoffMs(error as SourceError)
       // A cached snapshot is real data: serve it instead of blanking the layer.
-      if (lastGood) return { ...lastGood, source: 'adsb.lol (rate limited, last known positions)' }
+      if (lastGood) return cachedSnapshot()
       throw error
     }
 
     consecutiveFailures = 0
     backoffUntil = 0
-    const merged = mergeByHex(aircraft)
+    const merged = mergeByHex(result.aircraft)
     const features = merged
       .filter(isRenderable)
       .sort(compareInterest)
@@ -268,7 +349,7 @@ export const flightsLayer: LayerDefinition = {
     return {
       features,
       fetchedAt: Date.now(),
-      source: 'adsb.lol',
+      source: result.source,
     }
   },
 }
