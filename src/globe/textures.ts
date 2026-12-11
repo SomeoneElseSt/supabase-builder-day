@@ -1,6 +1,8 @@
+import { composeGlobe } from './detail';
+
 export type EarthImages = {
-  day: HTMLImageElement;
-  night: HTMLImageElement;
+  day: HTMLImageElement | HTMLCanvasElement;
+  night: HTMLImageElement | HTMLCanvasElement;
   topology: HTMLImageElement;
 };
 
@@ -12,13 +14,20 @@ const TOPOLOGY_URL = `${BASE}textures/earth-topology.png`;
 let cache: Promise<EarthImages | null> | null = null;
 
 /** Loads and decodes the three equirectangular textures once per page. */
-export function loadEarthImages(): Promise<EarthImages | null> {
-  cache ??= loadAll();
+export function loadEarthImages(maxTextureSize: number): Promise<EarthImages | null> {
+  cache ??= loadAll(maxTextureSize);
   return cache;
 }
 
-async function loadAll(): Promise<EarthImages | null> {
-  const [day, night, topology] = await Promise.all([loadImage(DAY_URL), loadImage(NIGHT_URL), loadImage(TOPOLOGY_URL)]);
+async function loadAll(maxTextureSize: number): Promise<EarthImages | null> {
+  // Prefer the 8192px NASA tile composite; fall back to the bundled 4096px textures.
+  const [tileDay, tileNight, topology] = await Promise.all([
+    composeGlobe('day', maxTextureSize),
+    composeGlobe('night', maxTextureSize),
+    loadImage(TOPOLOGY_URL),
+  ]);
+  const day = tileDay ?? (await loadImage(DAY_URL));
+  const night = tileNight ?? (await loadImage(NIGHT_URL));
   if (!day || !night || !topology) return null;
   return { day, night, topology };
 }

@@ -16,6 +16,8 @@ export type LayerFeature = {
   value?: number
   /** Square image shown in the pin, e.g. a station favicon or album cover. */
   imageUrl?: string
+  /** Short glyph drawn on the globe for this feature, e.g. a weather or plane symbol. */
+  glyph?: string
   /** External link opened when a feature is activated. */
   url?: string
   meta?: Record<string, string | number | null>

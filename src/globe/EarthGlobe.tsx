@@ -5,7 +5,9 @@ import world from 'world-atlas/countries-110m.json';
 import { subsolarPoint, type LngLat } from './solar';
 import { loadEarthImages } from './textures';
 import { createEarthRenderer, type EarthRenderer } from './webgl';
+import { createDetailManager } from './detail';
 import { drawStarfield } from './stars';
+import { buildClusters, drawLayers, hitTest, zoomBucket, type Cluster, type GlobeLayer, type HitTarget } from './layers';
 import './globe.css';
 
 export type GlobePin = {
@@ -30,13 +32,20 @@ export type EarthGlobeProps = {
   /** Override "now" for the terminator (e.g. for scrubbing). */
   date?: Date;
   className?: string;
+  /** Live data layers, drawn as zoom-aware clustered dots under the pins. */
+  layers?: GlobeLayer[];
+  onFeatureClick?: (layerId: string, featureId: string) => void;
 };
 
 const MIN_ZOOM = 0.7;
-const MAX_ZOOM = 4;
+const MAX_ZOOM = 10;
+const WHEEL_ZOOM_SENSITIVITY = 0.0007;
 const IDLE_RESUME_MS = 2500;
 const HALF_PI = Math.PI / 2;
 const ATMOSPHERE_PX = 34;
+// Sphere diameter as a fraction of the smaller viewport side at zoom 1.
+const GLOBE_FILL = 0.86;
+const DRAG_CLICK_TOLERANCE_PX = 4;
 const ACCENT = '#f2b45a';
 
 type Topo = Parameters<typeof mesh>[0];
@@ -44,17 +53,30 @@ type TopoObject = Parameters<typeof mesh>[1] & { type: 'GeometryCollection' };
 const topology = world as unknown as Topo;
 const BORDERS = mesh(topology, topology.objects.countries as TopoObject, (a, b) => a !== b);
 
+const EMPTY_LAYERS: GlobeLayer[] = [];
+
+let warnedNoWebgl = false;
+function warnNoWebgl() {
+  if (warnedNoWebgl) return;
+  warnedNoWebgl = true;
+  console.warn('[globe] WebGL2 unavailable or shader failed; sphere not rendered');
+}
+
 type ViewState = {
   rotate: [number, number];
   zoom: number;
   velocity: [number, number];
   lastInteraction: number;
   dragging: boolean;
+  /** Eased fly-to target (set by cluster clicks, cleared by any drag). */
+  target: { rotate: [number, number]; zoom: number } | null;
 };
 
 export function EarthGlobe({
   pins = [],
   onPinClick,
+  layers = EMPTY_LAYERS,
+  onFeatureClick,
   onVisiblePinsChange,
   initialCenter = [-30, 20],
   autoRotateSpeed = 4,
@@ -72,10 +94,11 @@ export function EarthGlobe({
     velocity: [0, 0],
     lastInteraction: 0,
     dragging: false,
+    target: null,
   });
 
-  const live = useRef({ pins, onVisiblePinsChange, autoRotateSpeed, date });
-  live.current = { pins, onVisiblePinsChange, autoRotateSpeed, date };
+  const live = useRef({ pins, onVisiblePinsChange, autoRotateSpeed, date, layers, onFeatureClick });
+  live.current = { pins, onVisiblePinsChange, autoRotateSpeed, date, layers, onFeatureClick };
 
   const projection = useMemo(() => geoOrthographic().clipAngle(90).precision(0.5), []);
 
@@ -88,6 +111,7 @@ export function EarthGlobe({
     const starsCtx = stars?.getContext('2d');
     if (!wrap || !canvas || !stars || !sphere || !ctx || !starsCtx) return;
     const renderer: EarthRenderer | null = createEarthRenderer(sphere);
+    const detail = createDetailManager((frame) => renderer?.setDetail(frame.day, frame.night, frame.box));
 
 
     let width = 0;
@@ -96,11 +120,25 @@ export function EarthGlobe({
     let frame = 0;
     let lastTime = performance.now();
     let lastVisibleKey = '';
+    let clusters: Cluster[] = [];
+    let clusterKey = '';
+    let clusteredLayers: GlobeLayer[] | null = null;
+    const hits: HitTarget[] = [];
+
+    // Re-cluster only when data, viewport, or the quantised zoom changes — never per rotation frame.
+    const refreshClusters = () => {
+      const bucket = zoomBucket(view.current.zoom);
+      const key = `${bucket}|${Math.min(width, height)}`;
+      if (key === clusterKey && clusteredLayers === live.current.layers) return;
+      clusters = buildClusters(live.current.layers, Math.min(width, height) * GLOBE_FILL * 0.5 * bucket);
+      clusterKey = key;
+      clusteredLayers = live.current.layers;
+    };
     let disposed = false;
     let sun: LngLat = subsolarPoint(new Date());
     let sunComputedAt = 0;
 
-    loadEarthImages().then((loaded) => {
+    loadEarthImages(renderer?.maxTextureSize ?? 0).then((loaded) => {
       if (disposed) return;
       if (loaded && renderer) renderer.setImages(loaded);
     });
@@ -129,16 +167,6 @@ export function EarthGlobe({
       sunComputedAt = now;
     };
 
-    const drawFallbackSphere = (cx: number, cy: number, radius: number) => {
-      const ocean = ctx.createRadialGradient(cx - radius * 0.3, cy - radius * 0.35, 0, cx, cy, radius);
-      ocean.addColorStop(0, '#1b4f8a');
-      ocean.addColorStop(1, '#06173a');
-      ctx.fillStyle = ocean;
-      ctx.beginPath();
-      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-      ctx.fill();
-    };
-
     const draw = (radius: number) => {
       const cx = width / 2;
       const cy = height / 2;
@@ -147,9 +175,11 @@ export function EarthGlobe({
 
       if (renderer?.hasImages()) {
         const [lambda, phi] = view.current.rotate;
+        detail.update({ center: [-lambda, -phi], radiusPx: radius, halfDiagonalPx: Math.hypot(width, height) / 2, dpr });
+        renderer.setDetailMix(detail.mix(1 / 60));
         renderer.render({ width, height, dpr, cx, cy, radius, atmosphere: ATMOSPHERE_PX, center: [-lambda, -phi], sun });
-      } else {
-        drawFallbackSphere(cx, cy, radius);
+      } else if (!renderer) {
+        warnNoWebgl();
       }
 
       // Hairline borders, barely there, for geographic orientation.
@@ -165,6 +195,10 @@ export function EarthGlobe({
       ctx.strokeStyle = 'rgba(190,225,255,0.55)';
       ctx.lineWidth = 1;
       ctx.stroke();
+
+      const [lambda, phi] = view.current.rotate;
+      refreshClusters();
+      drawLayers({ ctx, projection, clusters, zoom: view.current.zoom, center: [-lambda, -phi], hits });
     };
 
     const placePins = () => {
@@ -206,13 +240,21 @@ export function EarthGlobe({
         state.velocity = [state.velocity[0] * decay, state.velocity[1] * decay];
         if (Math.hypot(...state.velocity) < 0.05) state.velocity = [0, 0];
       }
+      if (state.target && !state.dragging) {
+        const ease = 1 - Math.pow(0.002, dt);
+        state.rotate[0] += shortestDelta(state.rotate[0], state.target.rotate[0]) * ease;
+        state.rotate[1] += (state.target.rotate[1] - state.rotate[1]) * ease;
+        state.zoom += (state.target.zoom - state.zoom) * ease;
+        state.lastInteraction = now;
+        if (Math.abs(state.target.zoom - state.zoom) < 0.01) state.target = null;
+      }
       const idleFor = now - state.lastInteraction;
       if (!state.dragging && idleFor > IDLE_RESUME_MS) {
         const ease = Math.min(1, (idleFor - IDLE_RESUME_MS) / 2000);
         state.rotate[0] += live.current.autoRotateSpeed * ease * dt;
       }
 
-      const radius = (Math.min(width, height) / 2 - ATMOSPHERE_PX) * state.zoom;
+      const radius = Math.min(width, height) * GLOBE_FILL * 0.5 * state.zoom;
       projection.scale(radius).translate([width / 2, height / 2]).rotate([state.rotate[0], state.rotate[1], 0]);
 
       refreshSun(now);
@@ -224,11 +266,30 @@ export function EarthGlobe({
 
     // --- Interaction ---
     let lastPointer: [number, number, number] | null = null;
+    let downAt: [number, number] | null = null;
+
+    const handleClick = (clientX: number, clientY: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const hit = hitTest(hits, clientX - rect.left, clientY - rect.top);
+      if (!hit) return;
+      const { cluster } = hit;
+      if (cluster.count === 1) {
+        live.current.onFeatureClick?.(cluster.layerId, cluster.lead.id);
+        return;
+      }
+      // Cluster: fly in so it splits apart.
+      view.current.target = {
+        rotate: [-cluster.lng, clampLat(-cluster.lat)],
+        zoom: Math.min(MAX_ZOOM, view.current.zoom * 2),
+      };
+    };
 
     const onPointerDown = (event: PointerEvent) => {
       canvas.setPointerCapture(event.pointerId);
       view.current.dragging = true;
+      view.current.target = null;
       view.current.velocity = [0, 0];
+      downAt = [event.clientX, event.clientY];
       view.current.lastInteraction = performance.now();
       lastPointer = [event.clientX, event.clientY, performance.now()];
     };
@@ -246,7 +307,10 @@ export function EarthGlobe({
       state.lastInteraction = now;
       lastPointer = [event.clientX, event.clientY, now];
     };
-    const onPointerUp = () => {
+    const onPointerUp = (event: PointerEvent) => {
+      const isClick = downAt && Math.hypot(event.clientX - downAt[0], event.clientY - downAt[1]) < DRAG_CLICK_TOLERANCE_PX;
+      downAt = null;
+      if (isClick) handleClick(event.clientX, event.clientY);
       view.current.dragging = false;
       view.current.lastInteraction = performance.now();
       if (lastPointer && performance.now() - lastPointer[2] > 80) view.current.velocity = [0, 0];
@@ -255,7 +319,8 @@ export function EarthGlobe({
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       const state = view.current;
-      state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, state.zoom * Math.exp(-event.deltaY * 0.0015)));
+      state.target = null;
+      state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, state.zoom * Math.exp(-event.deltaY * WHEEL_ZOOM_SENSITIVITY)));
       state.lastInteraction = performance.now();
     };
 
@@ -309,6 +374,10 @@ export function EarthGlobe({
       </div>
     </div>
   );
+}
+
+function shortestDelta(from: number, to: number): number {
+  return ((((to - from) % 360) + 540) % 360) - 180;
 }
 
 function clampLat(value: number): number {

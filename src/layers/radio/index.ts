@@ -42,6 +42,32 @@ function safeUrl(...candidates: string[]): string | undefined {
   return undefined
 }
 
+// Ordered: the first rule whose keyword appears in the station's tags wins.
+const GLYPH_RULES: ReadonlyArray<{ glyph: string; keywords: string[] }> = [
+  { glyph: '◉', keywords: ['news', 'talk', 'sport', 'public radio', 'information', 'noticias', 'nachrichten'] },
+  { glyph: '☊', keywords: ['jazz', 'blues', 'soul', 'swing'] },
+  { glyph: '♬', keywords: ['electronic', 'techno', 'house', 'trance', 'dance', 'edm', 'ambient', 'lounge', 'chill'] },
+  { glyph: '◈', keywords: ['rock', 'metal', 'punk', 'alternative', 'indie', 'grunge'] },
+  { glyph: '♫', keywords: ['pop', 'hits', 'top 40', 'charts', '80s', '90s'] },
+]
+const DEFAULT_GLYPH = '♪'
+
+function stationGlyph(tags: string): string {
+  const haystack = cleanText(tags).toLowerCase()
+  for (const rule of GLYPH_RULES) {
+    if (rule.keywords.some((keyword) => haystack.includes(keyword))) return rule.glyph
+  }
+  return DEFAULT_GLYPH
+}
+
+// Playable stream: any https candidate first (resolved before raw), then http as a last resort.
+function streamUrl(station: RadioStation): string | undefined {
+  const candidates = [cleanText(station.url_resolved), cleanText(station.url)]
+  const secure = candidates.find((value) => value.startsWith('https://'))
+  if (secure) return secure
+  return candidates.find((value) => value.startsWith('http://'))
+}
+
 // Bitrate when the station reports one, otherwise its community vote count.
 function stationValue(station: RadioStation): number {
   return station.bitrate > 0 ? station.bitrate : station.votes
@@ -56,6 +82,8 @@ function toFeature(station: RadioStation): LayerFeature | undefined {
   const name = cleanText(station.name)
   if (!name) return undefined
 
+  const stream = streamUrl(station)
+  const homepage = safeUrl(station.homepage)
   const country = cleanText(station.country)
   const tag = firstTag(station.tags)
   const sublabel = truncate([country, tag].filter(Boolean).join(LABEL_SEPARATOR), MAX_SUBLABEL_LENGTH)
@@ -68,7 +96,8 @@ function toFeature(station: RadioStation): LayerFeature | undefined {
     sublabel: sublabel || undefined,
     value: stationValue(station),
     imageUrl: safeFavicon(station.favicon),
-    url: safeUrl(station.url_resolved, station.url, station.homepage),
+    glyph: stationGlyph(station.tags),
+    url: stream ?? homepage,
     meta: {
       country: country || null,
       countrycode: cleanText(station.countrycode) || null,
@@ -78,7 +107,8 @@ function toFeature(station: RadioStation): LayerFeature | undefined {
       bitrate: station.bitrate > 0 ? station.bitrate : null,
       votes: station.votes,
       language: cleanText(station.language) || null,
-      homepage: safeUrl(station.homepage) ?? null,
+      stream: stream ?? null,
+      homepage: homepage ?? null,
     },
   }
 }

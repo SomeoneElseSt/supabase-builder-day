@@ -1,67 +1,11 @@
 import type { LngLat } from './solar';
 import type { EarthImages } from './textures';
+import type { DetailBox } from './detail';
 
 const RAD = Math.PI / 180;
 
 const VERTEX = `#version 300 es
 in vec2 aPos;
-// Catmull-Rom bicubic in 9 bilinear taps: sharp magnification without the bilinear texel grid.
-vec3 sampleBicubic(sampler2D tex, vec2 uv, vec2 size) {
-  vec2 samplePos = uv * size;
-  vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
-  vec2 f = samplePos - texPos1;
-  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-  vec2 w3 = f * f * (-0.5 + 0.5 * f);
-  vec2 w12 = w1 + w2;
-  vec2 p0 = (texPos1 - 1.0) / size;
-  vec2 p3 = (texPos1 + 2.0) / size;
-  vec2 p12 = (texPos1 + w2 / w12) / size;
-  vec3 result = vec3(0.0);
-  result += textureLod(tex, vec2(p0.x, p0.y), 0.0).rgb * w0.x * w0.y;
-  result += textureLod(tex, vec2(p12.x, p0.y), 0.0).rgb * w12.x * w0.y;
-  result += textureLod(tex, vec2(p3.x, p0.y), 0.0).rgb * w3.x * w0.y;
-  result += textureLod(tex, vec2(p0.x, p12.y), 0.0).rgb * w0.x * w12.y;
-  result += textureLod(tex, vec2(p12.x, p12.y), 0.0).rgb * w12.x * w12.y;
-  result += textureLod(tex, vec2(p3.x, p12.y), 0.0).rgb * w3.x * w12.y;
-  result += textureLod(tex, vec2(p0.x, p3.y), 0.0).rgb * w0.x * w3.y;
-  result += textureLod(tex, vec2(p12.x, p3.y), 0.0).rgb * w12.x * w3.y;
-  result += textureLod(tex, vec2(p3.x, p3.y), 0.0).rgb * w3.x * w3.y;
-  return max(result, vec3(0.0));
-}
-
-// Cubic B-spline in 4 bilinear taps: very smooth, used for elevation so coasts/relief never stair-step.
-float sampleBSpline(sampler2D tex, vec2 uv, vec2 texel) {
-  vec2 coord = uv / texel - 0.5;
-  vec2 i = floor(coord);
-  vec2 f = coord - i;
-  vec2 f2 = f * f;
-  vec2 f3 = f2 * f;
-  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
-  vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
-  vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
-  vec2 w3 = f3 / 6.0;
-  vec2 g0 = w0 + w1;
-  vec2 g1 = w2 + w3;
-  vec2 h0 = (i - 0.5 + w1 / g0) * texel;
-  vec2 h1 = (i + 1.5 + w3 / g1) * texel;
-  float a = textureLod(tex, vec2(h0.x, h0.y), 0.0).r;
-  float b = textureLod(tex, vec2(h1.x, h0.y), 0.0).r;
-  float c = textureLod(tex, vec2(h0.x, h1.y), 0.0).r;
-  float d = textureLod(tex, vec2(h1.x, h1.y), 0.0).r;
-  return g0.y * (g0.x * a + g1.x * b) + g1.y * (g0.x * c + g1.x * d);
-}
-
-// Mipmapped when minified, bicubic when magnified, blended across the transition.
-vec3 sampleAdaptive(sampler2D tex, vec2 uv, float uAlt, vec2 size) {
-  vec3 mipped = sampleSeamless(tex, uv, uAlt);
-  float footprint = min(abs(dFdx(uAlt)) + abs(dFdy(uAlt)), abs(dFdx(uv.x)) + abs(dFdy(uv.x))) * size.x;
-  float magnified = 1.0 - smoothstep(0.7, 1.2, footprint);
-  if (magnified <= 0.0) return mipped;
-  return mix(mipped, sampleBicubic(tex, uv, size), magnified);
-}
-
 void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
 
 // Everything is computed in a frame aligned to the view centre's meridian:
@@ -83,6 +27,10 @@ uniform vec3 uHalf;
 uniform vec2 uTopoTexel;
 uniform vec2 uDaySize;
 uniform vec2 uNightSize;
+uniform sampler2D uDetailDay;
+uniform sampler2D uDetailNight;
+uniform vec4 uDetailBox; // lonMin, latMin, lonMax, latMax (degrees)
+uniform float uDetailMix;
 out vec4 outColor;
 
 const float PI = 3.14159265359;
@@ -175,6 +123,19 @@ void main() {
   vec3 dayTex = sampleAdaptive(uDay, uv, uAlt, uDaySize);
   vec3 nightTex = sampleAdaptive(uNight, uv, uAlt, uNightSize);
 
+  // Streamed high-res tiles for the visible region, feathered at the box edge.
+  float lngDeg = (u - 0.5) * 360.0;
+  lngDeg += lngDeg < uDetailBox.x ? 360.0 : 0.0;
+  float latDeg = lat * 180.0 / PI;
+  vec2 detailUv = vec2((lngDeg - uDetailBox.x) / (uDetailBox.z - uDetailBox.x),
+                       (uDetailBox.w - latDeg) / (uDetailBox.w - uDetailBox.y));
+  float detailEdge = min(min(detailUv.x, 1.0 - detailUv.x), min(detailUv.y, 1.0 - detailUv.y));
+  float detailWeight = smoothstep(0.0, 0.03, detailEdge) * uDetailMix;
+  if (detailWeight > 0.0) {
+    dayTex = mix(dayTex, textureLod(uDetailDay, detailUv, 0.0).rgb, detailWeight);
+    nightTex = mix(nightTex, textureLod(uDetailNight, detailUv, 0.0).rgb, detailWeight);
+  }
+
   float h = sampleBSpline(uTopo, uv, uTopoTexel);
   vec2 tx = vec2(uTopoTexel.x, 0.0);
   vec2 ty = vec2(0.0, uTopoTexel.y);
@@ -195,12 +156,14 @@ void main() {
 
   float night = 1.0 - day;
   // Moonlit earthshine: luminance only, tinted cool blue (no green vegetation at night).
-  float nightLuma = dot(dayTex, vec3(0.3, 0.59, 0.11));
-  color += (nightLuma * vec3(0.045, 0.075, 0.16) + vec3(0.004, 0.009, 0.024)) * night;
-  color += nightTex * night * vec3(1.6, 1.2, 0.68);
+  color += (luma * vec3(0.10, 0.15, 0.28) + vec3(0.010, 0.026, 0.065) * (0.6 + 0.4 * ocean)) * night;
+  // Keep only the lit pixels of the night map (its land base is teal); tint them sodium-warm.
+  float lightLuma = dot(nightTex, vec3(0.3, 0.59, 0.11));
+  float cityMask = smoothstep(0.06, 0.32, lightLuma);
+  color += lightLuma * cityMask * night * vec3(2.6, 1.7, 0.78);
 
   float nh = max(0.0, dot(n, uHalf));
-  float glint = (pow(nh, 90.0) * 0.85 + pow(nh, 10.0) * 0.07) * day * ocean;
+  float glint = (pow(nh, 400.0) * 0.45 + pow(nh, 40.0) * 0.06) * day * ocean;
   color += vec3(1.0, 0.96, 0.88) * glint;
 
   float fresnel = pow(1.0 - z, 2.2);
@@ -235,7 +198,22 @@ export type SphereView = {
   sun: LngLat;
 };
 
+function createDetailTexture(gl: WebGL2RenderingContext, unit: number) {
+  const texture = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return texture;
+}
+
 export type EarthRenderer = {
+  maxTextureSize: number;
+  setDetail: (day: TexImageSource, night: TexImageSource, box: DetailBox) => void;
+  setDetailMix: (mix: number) => void;
   setImages: (images: EarthImages) => void;
   hasImages: () => boolean;
   render: (view: SphereView) => void;
@@ -252,7 +230,7 @@ function compile(gl: WebGL2RenderingContext, type: number, source: string) {
   return null;
 }
 
-function uploadTexture(gl: WebGL2RenderingContext, unit: number, image: HTMLImageElement) {
+function uploadTexture(gl: WebGL2RenderingContext, unit: number, image: TexImageSource) {
   const texture = gl.createTexture();
   gl.activeTexture(gl.TEXTURE0 + unit);
   gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -308,25 +286,44 @@ export function createEarthRenderer(canvas: HTMLCanvasElement): EarthRenderer | 
     topoTexel: loc('uTopoTexel'),
     daySize: loc('uDaySize'),
     nightSize: loc('uNightSize'),
+    detailBox: loc('uDetailBox'),
+    detailMix: loc('uDetailMix'),
   };
   gl.uniform1i(loc('uDay'), 0);
   gl.uniform1i(loc('uNight'), 1);
   gl.uniform1i(loc('uTopo'), 2);
+  gl.uniform1i(loc('uDetailDay'), 3);
+  gl.uniform1i(loc('uDetailNight'), 4);
+  gl.uniform1f(uniforms.detailMix, 0);
+  // 1×1 placeholders so units 3/4 are complete before any detail arrives.
+  const detailTextures = [createDetailTexture(gl, 3), createDetailTexture(gl, 4)];
 
   let textures: (WebGLTexture | null)[] = [];
 
   return {
+    maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
     setImages(images) {
       textures = [
         uploadTexture(gl, 0, images.day),
         uploadTexture(gl, 1, images.night),
         uploadTexture(gl, 2, images.topology),
       ];
-      gl.uniform2f(uniforms.topoTexel, 1 / images.topology.naturalWidth, 1 / images.topology.naturalHeight);
-      gl.uniform2f(uniforms.daySize, images.day.naturalWidth, images.day.naturalHeight);
-      gl.uniform2f(uniforms.nightSize, images.night.naturalWidth, images.night.naturalHeight);
+      gl.uniform2f(uniforms.topoTexel, 1 / images.topology.width, 1 / images.topology.height);
+      gl.uniform2f(uniforms.daySize, images.day.width, images.day.height);
+      gl.uniform2f(uniforms.nightSize, images.night.width, images.night.height);
     },
     hasImages: () => textures.length > 0,
+    setDetail(day, night, box) {
+      for (const [index, source] of [day, night].entries()) {
+        gl.activeTexture(gl.TEXTURE3 + index);
+        gl.bindTexture(gl.TEXTURE_2D, detailTextures[index]);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      }
+      gl.uniform4f(uniforms.detailBox, box.lonMin, box.latMin, box.lonMax, box.latMax);
+    },
+    setDetailMix(mix) {
+      gl.uniform1f(uniforms.detailMix, mix);
+    },
     render(view) {
       const { dpr } = view;
       const pixelWidth = Math.round(view.width * dpr);
@@ -356,7 +353,7 @@ export function createEarthRenderer(canvas: HTMLCanvasElement): EarthRenderer | 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     },
     dispose() {
-      for (const texture of textures) gl.deleteTexture(texture);
+      for (const texture of [...textures, ...detailTextures]) gl.deleteTexture(texture);
       gl.deleteProgram(program);
       gl.deleteBuffer(quad);
     },

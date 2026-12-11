@@ -42,6 +42,7 @@ function toFeature({ city, current }: WeatherReading): LayerFeature {
     label: city.name,
     sublabel: `${condition.text} · ${current.temperatureC.toFixed(1)}°C`,
     value: current.temperatureC,
+    glyph: current.isDay || condition.glyph !== '☀' ? condition.glyph : '☾',
     meta: {
       temperatureC: current.temperatureC,
       windKph: current.windKph,

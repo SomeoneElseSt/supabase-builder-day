@@ -12,6 +12,8 @@ Satellite-textured orthographic Earth (WebGL2 fragment shader, full device resol
 | `initialCenter` | `[lng, lat]` | `[-30, 20]` | |
 | `autoRotateSpeed` | `number` (deg/s) | `4` | `0` disables |
 | `date` | `Date` | now | Override terminator time |
+| `layers` | `GlobeLayer[]` | `[]` | `{ id, color, features: { id, lat, lng, value?, label? }[] }`. Zoom-scaled dots that cluster when zoomed out; click a cluster to fly in |
+| `onFeatureClick` | `(layerId, featureId) => void` | — | |
 | `className` | `string` | — | Globe fills its parent; give the parent a height |
 
 `DayNightLegend` is kept as a no-op export (the time badge was removed).
@@ -32,3 +34,5 @@ const pins: GlobePin[] = [
 ```
 
 Drag to rotate, wheel to zoom; auto-rotation resumes 2.5 s after the last interaction.
+
+Type: Familjen Grotesk (names, uppercase tags) and IBM Plex Mono (counts, values), loaded from Google Fonts in `globe.css`.
