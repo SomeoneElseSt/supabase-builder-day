@@ -8,8 +8,8 @@ const CADENCE_MS = 60_000
 const MAX_FEATURES = 400
 /** Positions older than this are dropped so the globe shows current traffic. */
 const MAX_POSITION_AGE_S = 45
-/** Rotate through the regions so each poll only spends two upstream requests. */
-const REGIONS_PER_POLL = 2
+/** Rotate through the regions: one upstream request per poll stays clear of the burst bucket. */
+const REGIONS_PER_POLL = 1
 /** Space out the region requests so a poll does not arrive as a burst. */
 const STAGGER_MS = 800
 /** Exponential backoff after failures: 30 s, 1 min, 2 min, capped at 5 min. */
@@ -20,6 +20,7 @@ const PROXY = 'https://savnfommsrafniqowvrq.supabase.co/functions/v1/now-proxy?p
 const ENDPOINT = `${PROXY}/v2/point`
 /** OpenSky: one anonymous request covers the whole planet (no key needed). */
 const OPENSKY_ENDPOINT = `${PROXY}/api/states/all`
+/** OpenSky through the proxy can hang, so it only gets a short, time-boxed attempt. */
 const OPENSKY_TIMEOUT_MS = 8_000
 const METERS_TO_FEET = 3.28084
 const MPS_TO_KNOTS = 1.943844
@@ -169,7 +170,8 @@ async function fetchOpenSky(signal?: AbortSignal): Promise<Aircraft[]> {
   const timeout = AbortSignal.timeout(OPENSKY_TIMEOUT_MS)
   const response = await fetch(OPENSKY_ENDPOINT, {
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    headers: { Accept: 'application/json' } })
+    headers: { Accept: 'application/json' },
+  })
   if (!response.ok) {
     throw sourceError(response.status, 'OpenSky', response.headers.get('retry-after'))
   }
@@ -179,7 +181,7 @@ async function fetchOpenSky(signal?: AbortSignal): Promise<Aircraft[]> {
 }
 
 /**
- * OpenSky first (one request for the whole globe), adsb.lol regions second.
+ * adsb.lol first (one region per poll), OpenSky second as a global backstop.
  * Only fails when every source failed, and reports the last real error.
  */
 async function fetchAnySource(signal?: AbortSignal): Promise<{ aircraft: Aircraft[]; source: string }> {
